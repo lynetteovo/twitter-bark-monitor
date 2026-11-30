@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -92,6 +93,7 @@ async def monitor_user(
     bark_url: str,
     state: dict[str, Any],
     include_retweets: bool,
+    push_latest_test: bool = False,
 ) -> bool:
     """Monitor a single user. Returns True if state changed."""
     user = await client.get_user_by_screen_name(username)
@@ -101,13 +103,16 @@ async def monitor_user(
     if isinstance(avatar_url, str):
         avatar_url = avatar_url.replace("_normal", "_400x400")
 
-    users_state = state.setdefault("users", {})
-    user_state = users_state.get(username)
-
-    fetched_ids = [int(t.id) for t in tweets if getattr(t, "id", None)]
-    if not fetched_ids:
+    valid_tweets = [t for t in tweets if getattr(t, "id", None)]
+    if not valid_tweets:
         print(f"@{username}: No tweets fetched.")
         return False
+
+    fetched_ids = [int(t.id) for t in valid_tweets]
+    latest_tweet = max(valid_tweets, key=lambda t: int(t.id))
+
+    users_state = state.setdefault("users", {})
+    user_state = users_state.get(username)
 
     # First run initialization: record current tweets without spamming old ones
     if not user_state or "last_tweet_id" not in user_state:
@@ -118,21 +123,33 @@ async def monitor_user(
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
         print(f"@{username}: Initialized baseline at tweet ID {max_id}.")
-        await send_bark(
-            bark_url=bark_url,
-            title=f"✅ 已开始监控 @{username}",
-            body=f"监控初始化成功，后续有新推文将第一时间推送（当前最新推文 ID: {max_id}）。",
-            url=f"https://x.com/{username}",
-            group=f"X-{username}",
-            icon=avatar_url,
-        )
+        if push_latest_test:
+            title, body, tweet_url = format_tweet_notification(username, latest_tweet)
+            await send_bark(
+                bark_url=bark_url,
+                title=f"[测试预览] {title}",
+                body=body,
+                url=tweet_url,
+                group=f"X-{username}",
+                icon=avatar_url,
+            )
+            print(f"@{username}: Sent latest tweet {latest_tweet.id} as preview.")
+        else:
+            await send_bark(
+                bark_url=bark_url,
+                title=f"✅ 已开始监控 @{username}",
+                body=f"监控初始化成功，后续有新推文将第一时间推送（当前最新推文 ID: {max_id}）。",
+                url=f"https://x.com/{username}",
+                group=f"X-{username}",
+                icon=avatar_url,
+            )
         return True
 
     last_tweet_id = int(user_state["last_tweet_id"])
     seen_ids = set(user_state.get("seen_ids", []))
 
     new_tweets = []
-    for tweet in tweets:
+    for tweet in valid_tweets:
         tid_str = str(tweet.id)
         tid_int = int(tweet.id)
         if tid_int > last_tweet_id and tid_str not in seen_ids:
@@ -140,6 +157,17 @@ async def monitor_user(
 
     if not new_tweets:
         print(f"@{username}: No new tweets since {last_tweet_id}.")
+        if push_latest_test:
+            title, body, tweet_url = format_tweet_notification(username, latest_tweet)
+            await send_bark(
+                bark_url=bark_url,
+                title=f"[测试预览] {title}",
+                body=body,
+                url=tweet_url,
+                group=f"X-{username}",
+                icon=avatar_url,
+            )
+            print(f"@{username}: Sent latest tweet {latest_tweet.id} as preview.")
         return False
 
     # Push in chronological order (oldest new tweet first)
@@ -190,6 +218,14 @@ async def main() -> None:
         "yes",
         "on",
     )
+    push_latest_test = os.getenv("PUSH_LATEST_TEST", "false").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    loop_seconds = int(os.getenv("LOOP_SECONDS", "0").strip() or "0")
+    poll_interval = max(30, int(os.getenv("POLL_INTERVAL", "120").strip() or "120"))
 
     if not bark_url_raw:
         print("Error: BARK_URL environment variable is required.", file=sys.stderr)
@@ -209,21 +245,38 @@ async def main() -> None:
     client = Client("zh-CN")
     client.set_cookies({"auth_token": auth_token, "ct0": ct0})
 
-    try:
-        for username in usernames:
-            changed = await monitor_user(
-                client=client,
-                username=username,
-                bark_url=bark_url,
-                state=state,
-                include_retweets=include_retweets,
-            )
-            state_changed = state_changed or changed
+    start_time = time.monotonic()
+    round_num = 0
 
-        # Clear previous error flag if run succeeded
-        if state.get("auth_error_notified"):
-            state["auth_error_notified"] = False
-            state_changed = True
+    try:
+        while True:
+            round_num += 1
+            print(f"--- Poll round {round_num} ---")
+            for username in usernames:
+                changed = await monitor_user(
+                    client=client,
+                    username=username,
+                    bark_url=bark_url,
+                    state=state,
+                    include_retweets=include_retweets,
+                    push_latest_test=(push_latest_test and round_num == 1),
+                )
+                state_changed = state_changed or changed
+
+            # Clear previous error flag if run succeeded
+            if state.get("auth_error_notified"):
+                state["auth_error_notified"] = False
+                state_changed = True
+
+            if state_changed:
+                save_state(state)
+
+            elapsed = time.monotonic() - start_time
+            if loop_seconds <= 0 or (elapsed + poll_interval) > loop_seconds + 15:
+                break
+
+            print(f"Sleeping {poll_interval}s before next check...")
+            await asyncio.sleep(poll_interval)
 
     except Exception as exc:
         err_msg = f"{type(exc).__name__}: {exc}"
