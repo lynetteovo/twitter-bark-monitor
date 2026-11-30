@@ -2,9 +2,18 @@ name: Monitor X Tweets to Bark
 
 on:
   schedule:
-    # 每 5 分钟检查一次（GitHub Actions 支持的最高定时频率，实际触发可能有几分钟队列波动）
+    # 每 5 分钟启动一次，每次运行内部每隔 2 分钟检查一轮（共 3 轮），将推送延迟压在 2~4 分钟内
     - cron: "*/5 * * * *"
   workflow_dispatch:
+    inputs:
+      push_latest:
+        description: "立即推送最新一条推文作为测试预览"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
 
 permissions:
   contents: write
@@ -36,6 +45,9 @@ jobs:
           X_CT0: ${{ secrets.X_CT0 }}
           TARGET_USERNAMES: "Saiki_Supadari"
           INCLUDE_RETWEETS: "true"
+          PUSH_LATEST_TEST: ${{ github.event_name == 'workflow_dispatch' && inputs.push_latest || 'false' }}
+          LOOP_SECONDS: ${{ github.event_name == 'schedule' && '240' || '0' }}
+          POLL_INTERVAL: "120"
         run: python monitor.py
 
       - name: Commit updated state.json
