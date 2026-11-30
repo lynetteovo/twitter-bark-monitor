@@ -1,2 +1,2 @@
-twikit>=2.2.0
+twifork
 httpx>=0.27.0
