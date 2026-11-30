@@ -7,6 +7,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from twikit import Client
@@ -36,6 +37,14 @@ def normalize_bark_url(raw_url: str) -> str:
     url = raw_url.strip().rstrip("/")
     if not url.startswith(("http://", "https://")):
         url = f"https://api.day.app/{url}"
+
+    # Strip any example path/query segments copied from Bark app
+    # e.g. https://api.day.app/<KEY>/这里改成你自己的推送内容 -> https://api.day.app/<KEY>
+    parsed = urlparse(url)
+    path_parts = [p for p in parsed.path.split("/") if p]
+    if path_parts:
+        clean_path = f"/{path_parts[0]}"
+        url = f"{parsed.scheme}://{parsed.netloc}{clean_path}"
     return url
 
 
