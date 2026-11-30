@@ -110,7 +110,6 @@ def format_tweet_notification(username: str, tweet: Any) -> tuple[str, str, str]
     body = text if text else "[媒体推文 / 无文字内容]"
     if len(body) > 500:
         body = body[:497] + "..."
-    body = f"{body}\n{tweet_url}"
 
     return title, body, tweet_url
 
