@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import os
 import sys
@@ -11,6 +12,7 @@ import httpx
 from twikit import Client
 
 STATE_FILE = Path(__file__).parent / "state.json"
+AVATARS_DIR = Path(__file__).parent / "avatars"
 DEFAULT_TARGET = "Saiki_Supadari"
 
 
@@ -105,6 +107,47 @@ def format_tweet_notification(username: str, tweet: Any) -> tuple[str, str, str]
     return title, body, tweet_url
 
 
+async def sync_avatar_mirror(username: str, source_url: str | None, state: dict[str, Any]) -> tuple[str | None, bool]:
+    """Download avatar into repo avatars/ folder and return a China-accessible CDN URL."""
+    custom_icon = os.getenv("CUSTOM_ICON_URL", "").strip()
+    if custom_icon:
+        return custom_icon, False
+
+    if not source_url:
+        return None, False
+
+    repo = os.getenv("GITHUB_REPOSITORY", "").strip()
+    if not repo:
+        return source_url, False
+
+    avatars_state = state.setdefault("avatars", {})
+    cached = avatars_state.get(username, {})
+    avatar_file = AVATARS_DIR / f"{username}.jpg"
+    url_hash = hashlib.md5(source_url.encode("utf-8")).hexdigest()[:8]
+    cdn_url = f"https://fastly.jsdelivr.net/gh/{repo}@main/avatars/{username}.jpg?v={url_hash}"
+
+    if cached.get("source_url") == source_url and avatar_file.exists():
+        return cdn_url, False
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as http:
+            resp = await http.get(source_url)
+            if resp.status_code == 200 and resp.content:
+                AVATARS_DIR.mkdir(parents=True, exist_ok=True)
+                avatar_file.write_bytes(resp.content)
+                avatars_state[username] = {
+                    "source_url": source_url,
+                    "cdn_url": cdn_url,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+                print(f"@{username}: Mirrored avatar to {avatar_file.name}")
+                return cdn_url, True
+    except Exception as exc:
+        print(f"@{username}: Avatar mirror failed ({exc}), falling back to source URL.")
+
+    return source_url, False
+
+
 async def monitor_user(
     client: Client,
     username: str,
@@ -117,9 +160,10 @@ async def monitor_user(
     user = await client.get_user_by_screen_name(username)
     tweets = await user.get_tweets("Tweets", count=10)
 
-    avatar_url = getattr(user, "profile_image_url", None)
-    if isinstance(avatar_url, str):
-        avatar_url = avatar_url.replace("_normal", "_400x400")
+    source_avatar = getattr(user, "profile_image_url", None)
+    if isinstance(source_avatar, str):
+        source_avatar = source_avatar.replace("_normal", "_400x400")
+    avatar_url, avatar_changed = await sync_avatar_mirror(username, source_avatar, state)
 
     valid_tweets = [t for t in tweets if getattr(t, "id", None)]
     if not valid_tweets:
@@ -186,7 +230,7 @@ async def monitor_user(
                 icon=avatar_url,
             )
             print(f"@{username}: Sent latest tweet {latest_tweet.id} as preview.")
-        return False
+        return avatar_changed
 
     # Push in chronological order (oldest new tweet first)
     new_tweets.sort(key=lambda t: int(t.id))
