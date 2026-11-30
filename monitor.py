@@ -37,6 +37,24 @@ def normalize_bark_url(raw_url: str) -> str:
     return url
 
 
+def load_accounts() -> list[dict[str, str]]:
+    """Load X accounts from environment variables (X_AUTH_TOKEN/X_CT0, _2, _3, ...)."""
+    accounts: list[dict[str, str]] = []
+
+    t1 = os.getenv("X_AUTH_TOKEN", "").strip()
+    c1 = os.getenv("X_CT0", "").strip()
+    if t1 and c1:
+        accounts.append({"name": "账号1", "auth_token": t1, "ct0": c1})
+
+    for idx in range(2, 11):
+        tk = os.getenv(f"X_AUTH_TOKEN_{idx}", "").strip()
+        ct = os.getenv(f"X_CT0_{idx}", "").strip()
+        if tk and ct:
+            accounts.append({"name": f"账号{idx}", "auth_token": tk, "ct0": ct})
+
+    return accounts
+
+
 async def send_bark(
     bark_url: str,
     title: str,
@@ -207,10 +225,17 @@ async def monitor_user(
     return True
 
 
+def build_clients(accounts: list[dict[str, str]]) -> list[tuple[str, Client]]:
+    clients: list[tuple[str, Client]] = []
+    for acc in accounts:
+        client = Client("zh-CN")
+        client.set_cookies({"auth_token": acc["auth_token"], "ct0": acc["ct0"]})
+        clients.append((acc["name"], client))
+    return clients
+
+
 async def main() -> None:
     bark_url_raw = os.getenv("BARK_URL", "").strip()
-    auth_token = os.getenv("X_AUTH_TOKEN", "").strip()
-    ct0 = os.getenv("X_CT0", "").strip()
     targets_raw = os.getenv("TARGET_USERNAMES", DEFAULT_TARGET).strip()
     include_retweets = os.getenv("INCLUDE_RETWEETS", "true").strip().lower() in (
         "1",
@@ -224,15 +249,25 @@ async def main() -> None:
         "yes",
         "on",
     )
+    verify_all_accounts = os.getenv("VERIFY_ALL_ACCOUNTS", "false").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
     loop_seconds = int(os.getenv("LOOP_SECONDS", "0").strip() or "0")
-    poll_interval = max(30, int(os.getenv("POLL_INTERVAL", "120").strip() or "120"))
+    poll_interval = max(30, int(os.getenv("POLL_INTERVAL", "60").strip() or "60"))
 
     if not bark_url_raw:
         print("Error: BARK_URL environment variable is required.", file=sys.stderr)
         sys.exit(1)
-    if not auth_token or not ct0:
-        print("Error: X_AUTH_TOKEN and X_CT0 environment variables are required.", file=sys.stderr)
+
+    accounts = load_accounts()
+    if not accounts:
+        print("Error: At least X_AUTH_TOKEN and X_CT0 are required.", file=sys.stderr)
         sys.exit(1)
+
+    print(f"Loaded {len(accounts)} X account(s): {', '.join(a['name'] for a in accounts)}")
 
     bark_url = normalize_bark_url(bark_url_raw)
     usernames = [u.strip().lstrip("@") for u in targets_raw.split(",") if u.strip()]
@@ -241,64 +276,121 @@ async def main() -> None:
 
     state = load_state()
     state_changed = False
+    account_errors: dict[str, bool] = state.setdefault("account_errors", {})
 
-    client = Client("zh-CN")
-    client.set_cookies({"auth_token": auth_token, "ct0": ct0})
+    clients = build_clients(accounts)
 
+    if verify_all_accounts:
+        print("=== Verifying all configured accounts ===")
+        results: list[str] = []
+        any_failed = False
+        for name, client in clients:
+            try:
+                user = await client.get_user_by_screen_name(usernames[0])
+                print(f"[{name}] OK -> fetched @{user.screen_name} (ID: {user.id})")
+                results.append(f"✅ {name}：正常")
+                if account_errors.get(name):
+                    account_errors[name] = False
+                    state_changed = True
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                print(f"[{name}] FAILED -> {err_msg}", file=sys.stderr)
+                results.append(f"❌ {name}：失败 ({err_msg[:80]})")
+                any_failed = True
+
+        await send_bark(
+            bark_url=bark_url,
+            title=f"🔍 X 双号轮询自检（共 {len(clients)} 个账号）",
+            body="\n".join(results) + "\n轮询间隔：每 1 分钟交替检查一次。",
+            group="X-Monitor-Alert",
+        )
+        if state_changed:
+            save_state(state)
+        if any_failed:
+            sys.exit(1)
+        return
+
+    next_idx = int(state.get("next_account_idx", 0)) % len(clients)
     start_time = time.monotonic()
     round_num = 0
 
-    try:
-        while True:
-            round_num += 1
-            print(f"--- Poll round {round_num} ---")
-            for username in usernames:
-                changed = await monitor_user(
-                    client=client,
-                    username=username,
-                    bark_url=bark_url,
-                    state=state,
-                    include_retweets=include_retweets,
-                    push_latest_test=(push_latest_test and round_num == 1),
-                )
-                state_changed = state_changed or changed
+    while True:
+        round_num += 1
+        print(f"--- Poll round {round_num} ---")
 
-            # Clear previous error flag if run succeeded
-            if state.get("auth_error_notified"):
-                state["auth_error_notified"] = False
+        round_succeeded = False
+        last_err_msg = ""
+
+        # Try starting from next_idx, failing over through remaining accounts if needed
+        for attempt in range(len(clients)):
+            idx = (next_idx + attempt) % len(clients)
+            acc_name, client = clients[idx]
+            try:
+                print(f"Using [{acc_name}] for poll round {round_num}...")
+                for username in usernames:
+                    changed = await monitor_user(
+                        client=client,
+                        username=username,
+                        bark_url=bark_url,
+                        state=state,
+                        include_retweets=include_retweets,
+                        push_latest_test=(push_latest_test and round_num == 1),
+                    )
+                    state_changed = state_changed or changed
+
+                # Success: clear error flag for this account & advance rotation pointer
+                if account_errors.get(acc_name):
+                    account_errors[acc_name] = False
+                    state_changed = True
+                if state.get("auth_error_notified"):
+                    state["auth_error_notified"] = False
+                    state_changed = True
+
+                next_idx = (idx + 1) % len(clients)
+                state["next_account_idx"] = next_idx
                 state_changed = True
-
-            if state_changed:
-                save_state(state)
-
-            elapsed = time.monotonic() - start_time
-            if loop_seconds <= 0 or (elapsed + poll_interval) > loop_seconds + 15:
+                round_succeeded = True
                 break
 
-            print(f"Sleeping {poll_interval}s before next check...")
-            await asyncio.sleep(poll_interval)
+            except Exception as exc:
+                last_err_msg = f"{type(exc).__name__}: {exc}"
+                print(f"[{acc_name}] error: {last_err_msg}", file=sys.stderr)
 
-    except Exception as exc:
-        err_msg = f"{type(exc).__name__}: {exc}"
-        print(f"Monitor error: {err_msg}", file=sys.stderr)
+                if not account_errors.get(acc_name):
+                    has_backup = len(clients) > 1
+                    backup_note = "已自动尝试切换其他备用账号继续监控。" if has_backup else "暂无备用账号。"
+                    await send_bark(
+                        bark_url=bark_url,
+                        title=f"⚠️ X {acc_name} Cookie 可能失效",
+                        body=f"{backup_note}\n错误详情：{last_err_msg[:180]}",
+                        group="X-Monitor-Alert",
+                    )
+                    account_errors[acc_name] = True
+                    state_changed = True
 
-        # Avoid spamming error alerts on every cron run
-        if not state.get("auth_error_notified"):
-            await send_bark(
-                bark_url=bark_url,
-                title="⚠️ X 推文监控异常",
-                body=f"抓取失败，可能是 X Cookie (auth_token / ct0) 已过期或触发风控：\n{err_msg[:200]}",
-                group="X-Monitor-Alert",
-            )
-            state["auth_error_notified"] = True
-            state_changed = True
+        if not round_succeeded:
+            if not state.get("auth_error_notified"):
+                await send_bark(
+                    bark_url=bark_url,
+                    title="🚨 所有 X 监控小号均不可用",
+                    body=f"全部 {len(clients)} 个账号本轮均抓取失败，请检查并更新 GitHub Secrets：\n{last_err_msg[:180]}",
+                    group="X-Monitor-Alert",
+                )
+                state["auth_error_notified"] = True
+                state_changed = True
+            if state_changed:
+                save_state(state)
+            sys.exit(1)
 
         if state_changed:
             save_state(state)
-        sys.exit(1)
 
-    if state_changed:
-        save_state(state)
+        elapsed = time.monotonic() - start_time
+        if loop_seconds <= 0 or (elapsed + poll_interval) > loop_seconds + 15:
+            break
+
+        print(f"Sleeping {poll_interval}s before next check...")
+        await asyncio.sleep(poll_interval)
 
 
 if __name__ == "__main__":
