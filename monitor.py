@@ -101,13 +101,52 @@ def format_tweet_notification(username: str, tweet: Any) -> tuple[str, str, str]
 
     custom_title = os.getenv("NOTIFICATION_TITLE", "").strip()
     if custom_title:
-        title = custom_title
+        base_title = custom_title
     elif username.lower() == "saiki_supadari":
-        title = "佐伯イッテツ"
+        base_title = "佐伯イッテツ"
     else:
-        title = f"@{username}"
+        base_title = f"@{username}"
 
-    body = text if text else "[媒体推文 / 无文字内容]"
+    retweeted = getattr(tweet, "retweeted_tweet", None)
+    quoted = getattr(tweet, "quote", None)
+    is_retweet = retweeted is not None or text.startswith("RT @")
+    is_quote = quoted is not None
+    is_reply = bool(getattr(tweet, "in_reply_to", None)) and not is_retweet
+
+    if is_retweet:
+        title = f"{base_title}（转推）"
+        if retweeted is not None:
+            rt_user = getattr(getattr(retweeted, "user", None), "screen_name", None)
+            rt_text = (
+                getattr(retweeted, "full_text", None)
+                or getattr(retweeted, "text", "")
+                or ""
+            ).strip()
+            if rt_user and rt_text:
+                body = f"RT @{rt_user}: {rt_text}"
+            else:
+                body = rt_text or text or "[媒体推文 / 无文字内容]"
+        else:
+            body = text or "[媒体推文 / 无文字内容]"
+    elif is_quote:
+        title = f"{base_title}（引用转发）"
+        q_user = getattr(getattr(quoted, "user", None), "screen_name", None)
+        q_text = (
+            getattr(quoted, "full_text", None)
+            or getattr(quoted, "text", "")
+            or ""
+        ).strip()
+        body = text or "[无评论文字]"
+        if q_text:
+            q_prefix = f"@{q_user}: " if q_user else ""
+            body = f"{body}\n\n引用 {q_prefix}{q_text}"
+    elif is_reply:
+        title = f"{base_title}（回复）"
+        body = text if text else "[媒体回复 / 无文字内容]"
+    else:
+        title = base_title
+        body = text if text else "[媒体推文 / 无文字内容]"
+
     if len(body) > 500:
         body = body[:497] + "..."
 
@@ -165,17 +204,27 @@ async def monitor_user(
 ) -> bool:
     """Monitor a single user. Returns True if state changed."""
     user = await client.get_user_by_screen_name(username)
-    tweets = await user.get_tweets("Tweets", count=10)
+    # "Replies" endpoint (UserTweetsAndReplies) returns original tweets, retweets, quotes, and replies
+    tweets = await user.get_tweets("Replies", count=15)
 
     source_avatar = getattr(user, "profile_image_url", None)
     if isinstance(source_avatar, str):
         source_avatar = source_avatar.replace("_normal", "_400x400")
     avatar_url, avatar_changed = await sync_avatar_mirror(username, source_avatar, state)
 
-    valid_tweets = [t for t in tweets if getattr(t, "id", None)]
+    valid_tweets = []
+    for t in tweets:
+        if not getattr(t, "id", None):
+            continue
+        t_user = getattr(t, "user", None)
+        t_screen = getattr(t_user, "screen_name", None) if t_user is not None else None
+        # Exclude other users' parent tweets that X includes in reply threads
+        if t_screen and t_screen.lower() != username.lower():
+            continue
+        valid_tweets.append(t)
     if not valid_tweets:
         print(f"@{username}: No tweets fetched.")
-        return False
+        return avatar_changed
 
     fetched_ids = [int(t.id) for t in valid_tweets]
     latest_tweet = max(valid_tweets, key=lambda t: int(t.id))
