@@ -99,15 +99,13 @@ def format_tweet_notification(username: str, tweet: Any) -> tuple[str, str, str]
     tweet_url = f"https://x.com/{username}/status/{tweet.id}"
     text = (getattr(tweet, "full_text", None) or getattr(tweet, "text", "") or "").strip()
 
-    is_retweet = getattr(tweet, "retweeted_tweet", None) is not None or text.startswith("RT @")
-    is_quote = getattr(tweet, "quote", None) is not None
-
-    if is_retweet:
-        title = f"🔁 @{username} 转发了推文"
-    elif is_quote:
-        title = f"💬 @{username} 引用了推文"
+    custom_title = os.getenv("NOTIFICATION_TITLE", "").strip()
+    if custom_title:
+        title = custom_title
+    elif username.lower() == "saiki_supadari":
+        title = "佐伯イッテツ"
     else:
-        title = f"🐦 @{username} 发布了新推文"
+        title = f"@{username}"
 
     body = text if text else "[媒体推文 / 无文字内容]"
     if len(body) > 500:
@@ -199,7 +197,7 @@ async def monitor_user(
             title, body, tweet_url = format_tweet_notification(username, latest_tweet)
             await send_bark(
                 bark_url=bark_url,
-                title=f"[测试预览] {title}",
+                title=title,
                 body=body,
                 url=tweet_url,
                 group=f"X-{username}",
@@ -233,7 +231,7 @@ async def monitor_user(
             title, body, tweet_url = format_tweet_notification(username, latest_tweet)
             await send_bark(
                 bark_url=bark_url,
-                title=f"[测试预览] {title}",
+                title=title,
                 body=body,
                 url=tweet_url,
                 group=f"X-{username}",
