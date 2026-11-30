@@ -2,18 +2,26 @@ name: Monitor X Tweets to Bark
 
 on:
   schedule:
-    # 每 5 分钟启动一次，每次运行内部每隔 2 分钟检查一轮（共 3 轮），将推送延迟压在 2~4 分钟内
+    # 每 5 分钟启动一次，每次运行内部每隔 1 分钟交替使用多个小号检查（共 5 轮），实际推送延迟约 1~2 分钟
     - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
       push_latest:
         description: "立即推送最新一条推文作为测试预览"
         required: false
-        default: "true"
+        default: "false"
         type: choice
         options:
-          - "true"
           - "false"
+          - "true"
+      verify_all_accounts:
+        description: "逐一检测所有已配置的小号是否可用"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
 
 permissions:
   contents: write
@@ -43,11 +51,16 @@ jobs:
           BARK_URL: ${{ secrets.BARK_URL }}
           X_AUTH_TOKEN: ${{ secrets.X_AUTH_TOKEN }}
           X_CT0: ${{ secrets.X_CT0 }}
+          X_AUTH_TOKEN_2: ${{ secrets.X_AUTH_TOKEN_2 }}
+          X_CT0_2: ${{ secrets.X_CT0_2 }}
+          X_AUTH_TOKEN_3: ${{ secrets.X_AUTH_TOKEN_3 }}
+          X_CT0_3: ${{ secrets.X_CT0_3 }}
           TARGET_USERNAMES: "Saiki_Supadari"
           INCLUDE_RETWEETS: "true"
           PUSH_LATEST_TEST: ${{ github.event_name == 'workflow_dispatch' && inputs.push_latest || 'false' }}
+          VERIFY_ALL_ACCOUNTS: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_all_accounts || 'false' }}
           LOOP_SECONDS: ${{ github.event_name == 'schedule' && '240' || '0' }}
-          POLL_INTERVAL: "120"
+          POLL_INTERVAL: "60"
         run: python monitor.py
 
       - name: Commit updated state.json
