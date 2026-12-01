@@ -20,7 +20,9 @@
       "updated_at": "2026-12-01T01:22:29.517105+00:00"
     }
   },
-  "account_errors": {},
+  "account_errors": {
+    "账号2": false
+  },
   "avatars": {
     "Saiki_Supadari": {
       "source_url": "https://pbs.twimg.com/profile_images/1641252046300155904/4htSThlZ_400x400.png",
