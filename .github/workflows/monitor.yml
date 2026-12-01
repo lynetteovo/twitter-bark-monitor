@@ -22,6 +22,11 @@ on:
         options:
           - "false"
           - "true"
+      loop_seconds:
+        description: "内部轮询总时长（秒），手动测试留 0，Cloudflare 定时触发传 840"
+        required: false
+        default: "0"
+        type: string
 
 permissions:
   contents: write
@@ -59,7 +64,7 @@ jobs:
           INCLUDE_RETWEETS: "true"
           PUSH_LATEST_TEST: ${{ github.event_name == 'workflow_dispatch' && inputs.push_latest || 'false' }}
           VERIFY_ALL_ACCOUNTS: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_all_accounts || 'false' }}
-          LOOP_SECONDS: ${{ github.event_name == 'schedule' && '840' || '0' }}
+          LOOP_SECONDS: ${{ github.event_name == 'schedule' && '840' || inputs.loop_seconds || '0' }}
           POLL_INTERVAL: "60"
         run: python monitor.py
 
