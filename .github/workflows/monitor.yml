@@ -2,8 +2,8 @@ name: Monitor X Tweets to Bark
 
 on:
   schedule:
-    # 每 5 分钟启动一次，每次运行内部每隔 1 分钟交替使用多个小号检查（共 5 轮），实际推送延迟约 1~2 分钟
-    - cron: "*/5 * * * *"
+    # 避开整点/5分高峰（GitHub 对 */5 限流丢单严重），改为每 15 分钟的错峰时间触发，单次运行内循环 14 分钟（每 60 秒轮询一次）
+    - cron: "2,17,32,47 * * * *"
   workflow_dispatch:
     inputs:
       push_latest:
@@ -59,7 +59,7 @@ jobs:
           INCLUDE_RETWEETS: "true"
           PUSH_LATEST_TEST: ${{ github.event_name == 'workflow_dispatch' && inputs.push_latest || 'false' }}
           VERIFY_ALL_ACCOUNTS: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_all_accounts || 'false' }}
-          LOOP_SECONDS: ${{ github.event_name == 'schedule' && '240' || '0' }}
+          LOOP_SECONDS: ${{ github.event_name == 'schedule' && '840' || '0' }}
           POLL_INTERVAL: "60"
         run: python monitor.py
 
