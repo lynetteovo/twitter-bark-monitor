@@ -325,6 +325,44 @@ async def monitor_user(
     return True
 
 
+def is_auth_error(exc: Exception) -> bool:
+    """Return True only when the error is likely a real Cookie/auth/lock issue, not a transient 5xx/network blip."""
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    # Transient server/network/rate-limit errors should silently failover without Cookie alerts
+    transient_markers = (
+        "servererror",
+        "status: 500",
+        "status: 502",
+        "status: 503",
+        "status: 504",
+        "status: 429",
+        "toomanyrequests",
+        "timeout",
+        "timed out",
+        "connecterror",
+        "readerror",
+        "remoteprotocolerror",
+        "upstream connect error",
+        "reset before headers",
+    )
+    if any(m in name or m in msg for m in transient_markers):
+        return False
+
+    auth_markers = (
+        "unauthorized",
+        "forbidden",
+        "accountlocked",
+        "accountsuspended",
+        "status: 401",
+        "status: 403",
+        "could not authenticate",
+        "bad authentication",
+        "invalid or expired token",
+    )
+    return any(m in name or m in msg for m in auth_markers)
+
+
 def build_clients(accounts: list[dict[str, str]]) -> list[tuple[str, Client]]:
     clients: list[tuple[str, Client]] = []
     for acc in accounts:
@@ -377,6 +415,8 @@ async def main() -> None:
     state = load_state()
     state_changed = False
     account_errors: dict[str, bool] = state.setdefault("account_errors", {})
+    account_auth_strikes: dict[str, int] = state.setdefault("account_auth_strikes", {})
+    all_fail_strikes = int(state.get("all_fail_strikes", 0))
 
     clients = build_clients(accounts)
 
@@ -438,9 +478,16 @@ async def main() -> None:
                     )
                     state_changed = state_changed or changed
 
-                # Success: clear error flag for this account & advance rotation pointer
+                # Success: clear error flags & strikes for this account, advance rotation pointer
                 if account_errors.get(acc_name):
                     account_errors[acc_name] = False
+                    state_changed = True
+                if account_auth_strikes.get(acc_name, 0) > 0:
+                    account_auth_strikes[acc_name] = 0
+                    state_changed = True
+                if all_fail_strikes > 0:
+                    all_fail_strikes = 0
+                    state["all_fail_strikes"] = 0
                     state_changed = True
                 if state.get("auth_error_notified"):
                     state["auth_error_notified"] = False
@@ -454,33 +501,45 @@ async def main() -> None:
 
             except Exception as exc:
                 last_err_msg = f"{type(exc).__name__}: {exc}"
-                print(f"[{acc_name}] error: {last_err_msg}", file=sys.stderr)
+                auth_fail = is_auth_error(exc)
+                print(f"[{acc_name}] {'auth' if auth_fail else 'transient'} error: {last_err_msg}", file=sys.stderr)
 
-                if not account_errors.get(acc_name):
-                    has_backup = len(clients) > 1
-                    backup_note = "已自动尝试切换其他备用账号继续监控。" if has_backup else "暂无备用账号。"
-                    await send_bark(
-                        bark_url=bark_url,
-                        title=f"⚠️ X {acc_name} Cookie 可能失效",
-                        body=f"{backup_note}\n错误详情：{last_err_msg[:180]}",
-                        group="X-Monitor-Alert",
-                    )
-                    account_errors[acc_name] = True
+                if auth_fail:
+                    strikes = int(account_auth_strikes.get(acc_name, 0)) + 1
+                    account_auth_strikes[acc_name] = strikes
                     state_changed = True
+                    # Require 2 consecutive auth failures before alerting to avoid false alarms
+                    if strikes >= 2 and not account_errors.get(acc_name):
+                        has_backup = len(clients) > 1
+                        backup_note = "已自动切换备用账号继续监控。" if has_backup else "暂无备用账号。"
+                        await send_bark(
+                            bark_url=bark_url,
+                            title=f"⚠️ X {acc_name} Cookie 已失效",
+                            body=f"{backup_note}\n请更新 GitHub Secrets 中对应的 Cookie。\n详情：{last_err_msg[:180]}",
+                            group="X-Monitor-Alert",
+                        )
+                        account_errors[acc_name] = True
+                        state_changed = True
 
         if not round_succeeded:
-            if not state.get("auth_error_notified"):
+            all_fail_strikes += 1
+            state["all_fail_strikes"] = all_fail_strikes
+            state_changed = True
+            # Only alert if all accounts fail 3 rounds in a row (ignore brief X 503 blips)
+            if all_fail_strikes >= 3 and not state.get("auth_error_notified"):
                 await send_bark(
                     bark_url=bark_url,
-                    title="🚨 所有 X 监控小号均不可用",
-                    body=f"全部 {len(clients)} 个账号本轮均抓取失败，请检查并更新 GitHub Secrets：\n{last_err_msg[:180]}",
+                    title="🚨 所有 X 监控小号连续抓取失败",
+                    body=f"全部 {len(clients)} 个账号已连续 {all_fail_strikes} 轮失败，请检查 Cookie 或 X 服务状态：\n{last_err_msg[:180]}",
                     group="X-Monitor-Alert",
                 )
                 state["auth_error_notified"] = True
                 state_changed = True
             if state_changed:
                 save_state(state)
-            sys.exit(1)
+            # Do not abort the whole 14-min loop on a single transient 503 round
+            if all_fail_strikes >= 3:
+                sys.exit(1)
 
         if state_changed:
             save_state(state)
