@@ -1,9 +1,6 @@
 name: Monitor X Tweets to Bark
 
 on:
-  schedule:
-    # 避开整点/5分高峰（GitHub 对 */5 限流丢单严重），改为每 15 分钟的错峰时间触发，单次运行内循环 14 分钟（每 60 秒轮询一次）
-    - cron: "2,17,32,47 * * * *"
   workflow_dispatch:
     inputs:
       push_latest:
@@ -38,6 +35,7 @@ concurrency:
 jobs:
   check-tweets:
     runs-on: ubuntu-latest
+    timeout-minutes: 18
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -62,9 +60,9 @@ jobs:
           X_CT0_3: ${{ secrets.X_CT0_3 }}
           TARGET_USERNAMES: "Saiki_Supadari"
           INCLUDE_RETWEETS: "true"
-          PUSH_LATEST_TEST: ${{ github.event_name == 'workflow_dispatch' && inputs.push_latest || 'false' }}
-          VERIFY_ALL_ACCOUNTS: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_all_accounts || 'false' }}
-          LOOP_SECONDS: ${{ github.event_name == 'schedule' && '840' || inputs.loop_seconds || '0' }}
+          PUSH_LATEST_TEST: ${{ inputs.push_latest || 'false' }}
+          VERIFY_ALL_ACCOUNTS: ${{ inputs.verify_all_accounts || 'false' }}
+          LOOP_SECONDS: ${{ inputs.loop_seconds || '0' }}
           POLL_INTERVAL: "60"
         run: python monitor.py
 
@@ -79,5 +77,6 @@ jobs:
           fi
           if ! git diff --staged --quiet; then
             git commit -m "chore: update tweet monitor state"
+            git pull --rebase origin main || true
             git push
           fi
