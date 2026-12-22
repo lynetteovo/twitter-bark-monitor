@@ -1,5 +1,5 @@
 {
-  "auth_error_notified": false,
+  "auth_error_notified": true,
   "users": {
     "Saiki_Supadari": {
       "last_tweet_id": 2135439578509213857,
@@ -70,5 +70,6 @@
     }
   },
   "next_account_idx": 0,
-  "account_auth_strikes": {}
+  "account_auth_strikes": {},
+  "all_fail_strikes": 3
 }
